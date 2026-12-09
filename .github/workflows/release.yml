@@ -1,46 +1,145 @@
-name: Build & Release
+name: Release
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（例如 1.1.0，手动构建时使用，不会发布 Release）'
+        required: false
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    runs-on: macos-latest
+  release:
+    name: Build and publish
+    runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: "Build universal binary (arm64 + x86_64)"
-        run: ./build.sh
+      - name: Resolve version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $VERSION"
+
+      - name: Build universal binary
         env:
           ARCHES: 'arm64 x86_64'
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: ./build.sh
 
-      - name: Verify binary architectures
+      - name: Verify artifacts
         run: |
-          lipo -info build/MultiOut.app/Contents/MacOS/MultiOut
+          set -eu
+          BIN=build/MultiOut.app/Contents/MacOS/MultiOut
+          lipo -info "$BIN"
+          lipo -archs "$BIN" | tr ' ' '\n' | grep -qx arm64
+          lipo -archs "$BIN" | tr ' ' '\n' | grep -qx x86_64
+          codesign --verify --strict build/MultiOut.app
+          test -f build/MultiOut.app/Contents/Resources/AppIcon.icns
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/MultiOut.app/Contents/Info.plist \
+            | grep -qx "${{ steps.meta.outputs.version }}"
+
+      - name: Core Audio self-test
+        run: |
+          set +e
           build/MultiOut.app/Contents/MacOS/MultiOut --selftest
+          code=$?
+          if [ "$code" -eq 2 ]; then
+            echo "::warning::运行环境没有音频输出设备，自检已跳过"
+            exit 0
+          fi
+          exit "$code"
 
-      - name: Package zip
+      - name: Package zip and checksum
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          set -eu
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent build/MultiOut.app dist/MultiOut.zip
+          ditto -c -k --sequesterRsrc --keepParent build/MultiOut.app "dist/MultiOut-${VERSION}.zip"
+          # 固定文件名的下载入口，方便 README 里长期引用
+          cp "dist/MultiOut-${VERSION}.zip" dist/MultiOut.zip
+          cd dist
+          shasum -a 256 "MultiOut-${VERSION}.zip" MultiOut.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - name: Upload artifact
+      - name: Write release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          PREV_TAG="$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)"
+          {
+            echo "## 安装"
+            echo
+            echo "1. 下载 \`MultiOut-${VERSION}.zip\`，解压得到 **MultiOut.app**"
+            echo "2. 拖进「应用程序」文件夹，双击启动，菜单栏出现扬声器图标"
+            echo "3. 首次打开若被 Gatekeeper 拦截（App 为 ad-hoc 签名），右键点击图标选择「打开」即可"
+            echo
+            echo "**系统要求**：macOS 13.0 及以上，Apple Silicon / Intel 通用二进制。"
+            echo
+            echo "## 本次变更"
+            echo
+            if [ -n "$PREV_TAG" ]; then
+              git log --pretty='- %s' "$PREV_TAG..HEAD" | grep -v '^- Merge' || echo "- 维护性更新"
+            else
+              git log --pretty='- %s' -20 | grep -v '^- Merge' || echo "- 首个版本"
+            fi
+            echo
+            echo "## 已知限制"
+            echo
+            echo "- 蓝牙 A2DP 存在约 100–200ms 固有延迟，与有线设备同播时可能听出轻微不同步"
+            echo "- 系统音量键作用于聚合设备本身，各设备音量请在面板滑块里调"
+            echo "- 少部分设备不提供可写软件音量，滑块会显示「需用设备自身音量键」"
+            echo
+            echo "## 校验"
+            echo
+            echo "下载后可核对 \`SHA256SUMS.txt\`：\`shasum -a 256 -c SHA256SUMS.txt\`"
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MultiOut.app
-          path: dist/MultiOut.zip
+          name: MultiOut-${{ steps.meta.outputs.version }}
+          path: |
+            dist/MultiOut-${{ steps.meta.outputs.version }}.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
 
-      - name: Create Release
+      - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/MultiOut.zip \
-            --title "MultiOut ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖上传产物"
+            gh release upload "$TAG" \
+              "dist/MultiOut-${VERSION}.zip" dist/MultiOut.zip dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" \
+              "dist/MultiOut-${VERSION}.zip" dist/MultiOut.zip dist/SHA256SUMS.txt \
+              --title "MultiOut v${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

@@ -58,18 +58,23 @@ final class AudioDeviceManager {
         }
     }
 
-    /// 所有可用的输出设备（过滤纯输入设备与聚合设备，App 自己的聚合设备不会出现在候选里）。
+    /// 所有可用的输出设备（过滤纯输入设备）。
+    /// 只排除 MultiOut 自己创建的聚合设备；用户在「音频 MIDI 设置」里手建的多输出设备仍然可选。
     func allOutputDevices() -> [AudioDevice] {
         var result: [AudioDevice] = []
         for id in CA.audioDeviceIDs(objectID: CA.systemObject, selector: kAudioHardwarePropertyDevices) {
             guard CA.hasOutputStreams(id) else { continue }
             let transport = CA.uint32Property(id, kAudioDevicePropertyTransportType) ?? 0
-            guard transport != kAudioDeviceTransportTypeAggregate else { continue }
             guard let uid = CA.stringProperty(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty else { continue }
+            if transport == kAudioDeviceTransportTypeAggregate, Self.isOwnAggregateUID(uid) { continue }
             let name = CA.stringProperty(id, kAudioObjectPropertyName) ?? "未知设备"
             result.append(AudioDevice(id: id, uid: uid, name: name, transportType: transport))
         }
         return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    static func isOwnAggregateUID(_ uid: String) -> Bool {
+        uid.hasPrefix(MultiOutConfig.aggregateUIDPrefix)
     }
 
     func defaultOutputDeviceID() -> AudioDeviceID? {
@@ -115,28 +120,39 @@ final class AudioDeviceManager {
         return (builtin ?? physical.first ?? devices.first)?.id
     }
 
-    /// 清理上次异常退出遗留的聚合设备；若遗留聚合设备正占据默认输出，先切到可用的物理输出再销毁。
+    /// 清理上次异常退出遗留的聚合设备（只应在启动时、本 App 尚未开启同播时调用）。
+    /// 若遗留聚合设备正占据默认输出，优先还原到上次记录的默认设备，其次挑一台可用的物理输出。
     func cleanupStaleAggregates() {
         let ids = CA.audioDeviceIDs(objectID: CA.systemObject, selector: kAudioHardwarePropertyDevices)
         var staleIDs = Set<AudioDeviceID>()
         for id in ids {
             guard let uid = CA.stringProperty(id, kAudioDevicePropertyDeviceUID),
-                  uid.hasPrefix(MultiOutConfig.aggregateUIDPrefix) else { continue }
+                  Self.isOwnAggregateUID(uid) else { continue }
             staleIDs.insert(id)
         }
         guard !staleIDs.isEmpty else { return }
 
         if let defaultID = defaultOutputDeviceID(), staleIDs.contains(defaultID) {
-            let candidates = ids.filter { !staleIDs.contains($0) && CA.hasOutputStreams($0) }
-            let best = candidates
-                .filter { (CA.uint32Property($0, kAudioDevicePropertyTransportType) ?? 0) != kAudioDeviceTransportTypeVirtual }
-                .first ?? candidates.first
-            if let best {
-                _ = setDefaultOutput(best)
+            var restored = false
+            // 1) 还原到崩溃前记录的默认设备
+            if let uid = Preferences.lastDefaultUID,
+               let id = deviceID(forUID: uid), !staleIDs.contains(id) {
+                restored = setDefaultOutput(id)
+            }
+            // 2) 兜底：内置扬声器优先，其次任意非虚拟输出
+            if !restored {
+                let candidates = ids.filter { !staleIDs.contains($0) && CA.hasOutputStreams($0) }
+                let physical = candidates.filter {
+                    (CA.uint32Property($0, kAudioDevicePropertyTransportType) ?? 0) != kAudioDeviceTransportTypeVirtual
+                }
+                if let best = physical.first ?? candidates.first {
+                    _ = setDefaultOutput(best)
+                }
             }
         }
         for id in staleIDs {
             AudioHardwareDestroyAggregateDevice(id)
         }
+        Preferences.lastDefaultUID = nil
     }
 }

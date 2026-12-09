@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and self-test
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          swiftc --version | head -2
+
+      - name: Build universal binary
+        env:
+          ARCHES: 'arm64 x86_64'
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: ./build.sh
+
+      - name: Verify architectures
+        run: |
+          BIN=build/MultiOut.app/Contents/MacOS/MultiOut
+          lipo -info "$BIN"
+          lipo -archs "$BIN" | tr ' ' '\n' | grep -qx arm64
+          lipo -archs "$BIN" | tr ' ' '\n' | grep -qx x86_64
+
+      - name: Verify bundle
+        run: |
+          codesign --verify --strict build/MultiOut.app
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/MultiOut.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/MultiOut.app/Contents/Info.plist
+          test -f build/MultiOut.app/Contents/Resources/AppIcon.icns
+
+      - name: Core Audio self-test
+        run: |
+          set +e
+          build/MultiOut.app/Contents/MacOS/MultiOut --selftest
+          code=$?
+          if [ "$code" -eq 2 ]; then
+            echo "::warning::运行环境没有音频输出设备，自检已跳过"
+            exit 0
+          fi
+          exit "$code"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiOut-app
+          path: build/MultiOut.app
+          if-no-files-found: error
